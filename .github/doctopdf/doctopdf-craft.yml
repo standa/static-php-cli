@@ -1,0 +1,46 @@
+# Build config for the Legito DocToPdf Windows runtime.
+#
+# Rebuilds the upstream "spc-min" combination (ctype, fileinfo, filter, iconv,
+# mbstring, tokenizer, phar) plus what DocToPdf actually needs at runtime:
+#
+#   com_dotnet  `new COM('Word.Application')` in infrastructure/roadrunner/word-host.php
+#   sockets     spiral/goridge, spiral/roadrunner-worker, bunny/bunny
+#   zlib        box.json.dist uses "compression": "GZ", so the phar stub needs it
+#   openssl     AMQPS / https streams
+#   opcache     long-lived consumer process, worth the startup cost
+#
+# pcntl/posix are Unix-only and deliberately absent. Static PHP has no dl(), so
+# anything not listed here cannot be loaded later.
+#
+# Not named craft.yml because upstream .gitignore ignores that name at any depth;
+# `spc craft` takes the path as an argument instead:
+#
+#   .\bin\spc craft .github\doctopdf\doctopdf-craft.yml
+php-version: '8.5'
+
+extensions: com_dotnet,ctype,fileinfo,filter,iconv,mbstring,opcache,openssl,phar,sockets,tokenizer,zlib
+
+# cli   -> buildroot/bin/php.exe
+# micro -> buildroot/bin/micro.sfx, combined with doctopdf.phar into a single
+#          doctopdf.exe via `spc micro:combine`
+sapi: cli,micro
+
+debug: false
+
+build-options:
+  with-hardcoded-ini:
+    - memory_limit=512M
+  # Left at the default (console subsystem) on purpose: nssm supervises the
+  # service and needs stdout/stderr to capture. enable-micro-win32 would make
+  # micro a GUI-subsystem binary with no console streams.
+
+download-options:
+  prefer-binary: true
+  retry: 2
+
+craft-options:
+  # Run `spc doctor -y` as a separate step instead. Craft's inline doctor cannot
+  # bootstrap a clean Windows box: unlike DoctorCommand it never sets
+  # SPC_SKIP_TOOLCHAIN_CHECK, so its first autofix (install-vswhere) trips over
+  # the MSVC toolchain init that needs the vswhere.exe it is installing.
+  doctor: false

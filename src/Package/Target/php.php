@@ -382,7 +382,12 @@ class php extends TargetPackage
             logger()->info("Adding hardcoded INI [{$source_name} = {$ini_value}]");
         }
         if (!empty($custom_ini)) {
-            ApplicationContext::invoke([SourcePatcher::class, 'patchHardcodedINI'], [$package->getSourceDir(), $custom_ini]);
+            // CallbackInvoker resolves by type name or parameter name, never positionally,
+            // so the context must be keyed by SourcePatcher::patchHardcodedINI's parameter names.
+            ApplicationContext::invoke([SourcePatcher::class, 'patchHardcodedINI'], [
+                'php_source_dir' => $package->getSourceDir(),
+                'ini' => $custom_ini,
+            ]);
         }
 
         // Patch StaticPHP version

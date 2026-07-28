@@ -1,0 +1,188 @@
+# Builds the Legito DocToPdf PHP runtime for Windows x64: a static php.exe with
+# ext-com_dotnet compiled in, plus micro.sfx for packing doctopdf.phar into a
+# single doctopdf.exe.
+#
+# Fork-local workflow — not intended for upstream. The build config lives in
+# .github/doctopdf/doctopdf-craft.yml.
+name: DocToPdf — build PHP (Windows x64, com_dotnet)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: [ 'doctopdf-php-*' ]   # e.g. doctopdf-php-8.5.3-1 -> also publishes a Release
+
+permissions:
+  contents: write                # required by the release step
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  CRAFT_FILE: .github/doctopdf/doctopdf-craft.yml
+
+jobs:
+  build:
+    name: php + com_dotnet (windows-x86_64)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      # spc itself needs PHP >= 8.4 to run. (Alternative: .\bin\setup-runtime.ps1)
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer:v2
+          extensions: mbstring, zlib
+          coverage: none
+
+      - uses: actions/cache@v4
+        with:
+          path: vendor
+          key: spc-vendor-${{ hashFiles('composer.lock') }}
+
+      - run: composer install --no-dev --classmap-authoritative --no-interaction --no-progress
+
+      # php-src is re-fetched every run (craft forces ignore-cache=php-src when
+      # php-version is set), but libraries and tools cache fine.
+      - uses: actions/cache@v4
+        with:
+          path: downloads
+          key: spc-dl-${{ hashFiles('.github/doctopdf/doctopdf-craft.yml', 'config/**') }}
+
+      # Must be its own step: DoctorCommand::handle() sets SPC_SKIP_TOOLCHAIN_CHECK
+      # before running the checks, and craft's inline doctor does not. Without it,
+      # the very first autofix (install-vswhere) calls PackageInstaller::run(), which
+      # calls GlobalEnvManager::afterInit() -> MSVCToolchain::afterInit() ->
+      # WindowsUtil::findVisualStudio() -> "vswhere.exe not found" — the tool it is
+      # in the middle of installing. Running `doctor` first breaks that cycle.
+      - name: spc doctor
+        run: .\bin\spc doctor -y
+
+      # craft-options.doctor is false in the craft file, so this is download -> build
+      - name: spc craft
+        run: .\bin\spc craft $env:CRAFT_FILE
+
+      - name: verify com_dotnet is compiled in
+        run: |
+          .\buildroot\bin\php.exe -v
+          .\buildroot\bin\php.exe .github\doctopdf\verify-runtime.php
+
+      # buildroot/license is not a build output — dump-license has to be asked for.
+      # Needed for redistribution: the binary statically links OpenSSL, zlib et al.
+      - name: dump licenses
+        run: |
+          $exts = (php .github\doctopdf\craft-extensions.php $env:CRAFT_FILE)
+          Write-Host "dumping licenses for: $exts"
+          .\bin\spc dump-license --for-extensions="$exts"
+
+      - name: package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = (.\buildroot\bin\php.exe -r 'echo PHP_VERSION;')
+          "PHP_FULL_VERSION=${v}" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item buildroot\bin\php.exe dist\
+          if (Test-Path buildroot\bin\micro.sfx) { Copy-Item buildroot\bin\micro.sfx dist\ }
+          if (Test-Path buildroot\license)      { Copy-Item -Recurse buildroot\license dist\license }
+          Copy-Item $env:CRAFT_FILE dist\doctopdf-craft.yml
+          Copy-Item .github\doctopdf\verify-runtime.php dist\
+          # Manifest taken from the binary itself rather than a build-time file:
+          # v3 emits no build-extensions.json / build-libraries.json (that was v2).
+          .\buildroot\bin\php.exe -m | Out-File -Encoding utf8 dist\extensions.txt
+          # record exactly which spc revision produced this
+          "spc commit: $(git rev-parse HEAD)`nspc version: $(.\bin\spc --version)`nphp: ${v}" | Out-File -Encoding utf8 dist\BUILD-INFO.txt
+          Compress-Archive -Path dist\* -DestinationPath "php-${v}-com_dotnet-win-x64.zip"
+          Get-ChildItem dist -Recurse | Select-Object -ExpandProperty FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: php-${{ env.PHP_FULL_VERSION }}-com_dotnet-win-x64
+          path: php-*.zip
+          retention-days: 90
+
+      # ---- release (tags only) ----------------------------------------------
+      # Tag format: doctopdf-php-<php-version>-<build>, e.g. doctopdf-php-8.5.8-1
+      #
+      # craft pins php-version to major.minor, so php.net serves whatever the
+      # latest 8.5.x is on the day the tag builds. Assert the tag's claim against
+      # the binary rather than shipping a release whose name lies about its
+      # contents.
+      - name: check tag matches the built PHP version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^doctopdf-php-(\d+\.\d+\.\d+)-\d+$') {
+            throw "Tag '$tag' does not match doctopdf-php-<x.y.z>-<build>"
+          }
+          $claimed = $Matches[1]
+          if ($claimed -ne $env:PHP_FULL_VERSION) {
+            throw "Tag claims PHP $claimed but the build produced $env:PHP_FULL_VERSION. Re-tag, or pin php-version in the craft file."
+          }
+          Write-Host "tag and binary agree on PHP $claimed"
+
+      - name: assemble release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-PSDebug -Trace 1          # echo each line, so a failure names itself
+          $v = $env:PHP_FULL_VERSION
+          Write-Host "PHP_FULL_VERSION=[$v]"
+          Get-ChildItem . -File | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          Get-ChildItem dist -File | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+
+          New-Item -ItemType Directory -Force release | Out-Null
+          # Standalone binaries so they can be fetched individually, without
+          # pulling the whole bundle, and without vendoring them into a repo.
+          Copy-Item dist\php.exe "release\php-${v}-cli-win-x64-com_dotnet.exe"
+          if (Test-Path dist\micro.sfx) {
+            Copy-Item dist\micro.sfx "release\php-${v}-micro-win-x64-com_dotnet.sfx"
+          }
+          # Bundle: binaries + licenses + craft config + verify script + BUILD-INFO
+          Copy-Item "php-${v}-com_dotnet-win-x64.zip" release\
+
+          # Materialise the file list and the hash lines BEFORE opening the output
+          # file. Piping Get-FileHash release\* straight into Out-File release\...
+          # deadlocks on itself: Out-File's begin block creates and locks
+          # SHA256SUMS.txt, then Get-FileHash's wildcard enumerates that same
+          # locked file and cannot read it.
+          $files = @(Get-ChildItem release -File)
+          $lines = foreach ($f in $files) {
+            "$((Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower())  $($f.Name)"
+          }
+          Set-Content -Path release\SHA256SUMS.txt -Value $lines -Encoding ascii
+
+          Set-PSDebug -Off
+          Get-Content release\SHA256SUMS.txt | Write-Host
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: PHP ${{ env.PHP_FULL_VERSION }} + com_dotnet (Windows x64)
+          files: release/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            Static PHP **${{ env.PHP_FULL_VERSION }}** for Windows x64, built with
+            `ext-com_dotnet` so `new COM('Word.Application')` works. Built for the
+            Legito DocToPdf service; no upstream affiliation.
+
+            | Asset | |
+            |---|---|
+            | `php-${{ env.PHP_FULL_VERSION }}-cli-win-x64-com_dotnet.exe` | the CLI binary |
+            | `php-${{ env.PHP_FULL_VERSION }}-micro-win-x64-com_dotnet.sfx` | phpmicro, for `spc micro:combine` into a single-file app |
+            | `php-${{ env.PHP_FULL_VERSION }}-com_dotnet-win-x64.zip` | both binaries plus licenses, extension manifest, craft config and BUILD-INFO |
+            | `SHA256SUMS.txt` | checksums |
+
+            **Extensions:** com_dotnet, ctype, fileinfo, filter, iconv, mbstring,
+            opcache, openssl, phar, sockets, tokenizer, zlib — plus the always-on
+            core set. Static PHP has no `dl()`, so nothing else can be added at
+            runtime.
+
+            **Not UPX-packed.** Unlike upstream's `spc-min`, `with-upx-pack` is off:
+            packed PE binaries are a common antivirus heuristic trigger, and this
+            runs as a long-lived service on Word hosts.
+
+            **Not verified against Word.** CI has no Word installed, so the build
+            only proves `com_dotnet` is compiled in and the `COM` class registers.
+
+            Built by `.github/workflows/doctopdf-build-php-windows.yml` from
+            ${{ github.sha }}; see `BUILD-INFO.txt` in the zip.
