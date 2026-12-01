@@ -41,14 +41,18 @@ trait unix
         // php-src patches from micro (reads SPC_MICRO_PATCHES env var)
         SourcePatcher::patchPhpSrc();
 
-        // patch configure.ac for musl and musl-toolchain
+        // third-party extensions compiled statically still use macros removed in PHP 8.6
+        self::installRemovedMacroCompatHeader("{$package->getSourceDir()}/main/php.h");
+
+        // patch libc detection for musl and musl-toolchain
         $musl = SystemTarget::getTargetOS() === 'Linux' && SystemTarget::getLibc() === 'musl';
-        FileSystem::backupFile(SOURCE_PATH . '/php-src/configure.ac');
-        FileSystem::replaceFileStr(
-            SOURCE_PATH . '/php-src/configure.ac',
-            'if command -v ldd >/dev/null && ldd --version 2>&1 | grep ^musl >/dev/null 2>&1',
-            'if ' . ($musl ? 'true' : 'false')
-        );
+        foreach (['configure.ac', 'build/php.m4'] as $libc_probe_file) {
+            FileSystem::replaceFileStr(
+                SOURCE_PATH . "/php-src/{$libc_probe_file}",
+                'command -v ldd >/dev/null && ldd --version 2>&1 | grep ^musl >/dev/null 2>&1',
+                $musl ? 'true' : 'false'
+            );
+        }
 
         // let php m4 tools use static pkg-config
         FileSystem::replaceFileStr("{$package->getSourceDir()}/build/php.m4", 'PKG_CHECK_MODULES(', 'PKG_CHECK_MODULES_STATIC(');
@@ -90,6 +94,14 @@ trait unix
         $cmd = getenv('SPC_CMD_PREFIX_PHP_CONFIGURE');
 
         $args = [];
+        // Cross builds: tell autoconf it must not execute compiled test programs
+        if (SystemTarget::isCrossCompiling()) {
+            $host = SystemTarget::getTargetOS() === 'Darwin'
+                ? SystemTarget::getTargetArch() . '-apple-darwin'
+                : SystemTarget::getCanonicalTriple();
+            $args[] = '--build=' . SystemTarget::getBuildTriple();
+            $args[] = '--host=' . $host;
+        }
         $version_id = self::getPHPVersionID();
 
         // disable undefined behavior sanitizer when opcache JIT is enabled (Linux only)
@@ -117,8 +129,14 @@ trait unix
         if ($option = $package->getBuildOption('with-config-file-scan-dir', false)) {
             $args[] = "--with-config-file-scan-dir={$option}";
         }
+        if ($option = $package->getBuildOption('with-sysconfdir', false)) {
+            $args[] = "--sysconfdir={$option}";
+        }
         // perform enable cli options
-        $args[] = $installer->isPackageResolved('php-cli') ? '--enable-cli' : '--disable-cli';
+        // PHP >= 8.6 links the CLI objects into libphp for do_php_cli()
+        $cli = $installer->isPackageResolved('php-cli')
+            || ($version_id >= 80600 && $installer->isPackageResolved('php-embed'));
+        $args[] = $cli ? '--enable-cli' : '--disable-cli';
         $args[] = $installer->isPackageResolved('php-fpm')
             ? '--enable-fpm' . ($installer->isPackageResolved('libacl') ? ' --with-fpm-acl' : '')
             : '--disable-fpm';
@@ -134,16 +152,41 @@ trait unix
 
         $static_extension_str = $this->makeStaticExtensionString($installer);
 
-        // reuse the same make vars so configure conftest links use the same LIBS (incl. -framework flags)
-        $vars = $this->makeVars($installer);
+        $configure_str = "{$cmd} {$args} {$static_extension_str}";
+        if ($version_id >= 80600) {
+            $configure_str = str_replace('--with-pic', '--enable-pic', $configure_str);
+        }
+
+        // Configure probes need macOS frameworks, but not static libraries that expose polyfills.
+        $config_util = new SPCConfigUtil();
+        $resolved_package_names = array_keys($installer->getResolvedPackages());
+        $libs = SystemTarget::getRuntimeLibs();
+        // Extension configure checks link against static C++ libraries (e.g. -lgearman, -lsnappy),
+        // so the probe link lines need the C++ runtime for the same reason the final link does.
+        if ($libcpp = $config_util->getCppRuntimeLib($resolved_package_names)) {
+            $libs = trim("{$libs} {$libcpp}");
+        }
+        if (SystemTarget::getTargetOS() === 'Darwin') {
+            $frameworks = $config_util->getFrameworksString($resolved_package_names);
+            $libs = trim("{$libs} {$frameworks}");
+
+            // ext/gettext's probe (AC_CHECK_LIB(intl, bindtextdomain)) links the static
+            // libintl.a built by us, which references GNU libiconv symbols
+            // (_libiconv/_libiconv_open) because gettext is configured with
+            // --with-iconv-prefix. macOS libc has no gettext, so the probe cannot fall back
+            // to -lc and fails with "Unable to find required gettext library".
+            if ($installer->isPackageResolved('gettext') && $installer->getLibraryPackage('libiconv') !== null) {
+                $libs = trim("{$libs} -liconv -lcharset");
+            }
+        }
 
         // run ./configure with args
         $this->seekPhpSrcLogFileOnException(fn () => shell()->cd($package->getSourceDir())->setEnv([
             'CFLAGS' => getenv('SPC_CMD_VAR_PHP_MAKE_EXTRA_CFLAGS'),
             'CPPFLAGS' => "-I{$package->getIncludeDir()}",
             'LDFLAGS' => "-L{$package->getLibDir()} " . getenv('SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS'),
-            'LIBS' => $vars['EXTRA_LIBS'] ?? '',
-        ])->exec("{$cmd} {$args} {$static_extension_str}"), $package->getSourceDir());
+            'LIBS' => $libs,
+        ])->exec($configure_str), $package->getSourceDir());
     }
 
     #[BeforeStage('php', [self::class, 'makeForUnix'], 'php')]
@@ -208,6 +251,7 @@ trait unix
     {
         logger()->info('cleaning up php-src build files');
         shell()->cd($package->getSourceDir())->exec('make clean');
+        $this->cleanLinkedExtensionBuildState($package->getSourceDir());
 
         if ($installer->isPackageResolved('php-cli')) {
             $package->runStage([self::class, 'makeCliForUnix']);
@@ -380,6 +424,7 @@ trait unix
 
             FileSystem::replaceFileLineContainsString(BUILD_BIN_PATH . '/php-config', 'extension_dir=', 'extension_dir="' . BUILD_MODULES_PATH . '"');
             FileSystem::replaceFileStr(BUILD_LIB_PATH . '/php/build/phpize.m4', 'test "[$]$1" = "no" && $1=yes', '# test "[$]$1" = "no" && $1=yes');
+            self::installRemovedMacroCompatHeader(BUILD_ROOT_PATH . '/include/php/main/php.h');
         }
 
         try {
@@ -636,6 +681,42 @@ trait unix
     }
 
     /**
+     * Remove build artifacts that `make clean` cannot reach.
+     *
+     * Extension sources are linked into php-src/ext (symlinks on Unix, junctions on Windows), so
+     * the `find` commands of `make clean` do not descend into them: *.lo/*.o/*.dep files from an
+     * earlier build survive. Stale .dep files are not just garbage - they carry absolute header
+     * prerequisites of the tree that produced them, so a build after a PHP version switch can
+     * fail with "No rule to make target .../main/php_config.h" (or silently reuse stale objects).
+     *
+     * @param string $php_src_dir The extracted php-src directory
+     */
+    protected function cleanLinkedExtensionBuildState(string $php_src_dir): void
+    {
+        $php_src_dir = FileSystem::convertPath($php_src_dir);
+        $php_src_real = realpath($php_src_dir);
+        if ($php_src_real === false) {
+            return;
+        }
+        $php_src_prefix = rtrim(FileSystem::convertPath($php_src_real), '/\\') . DIRECTORY_SEPARATOR;
+
+        foreach (glob($php_src_dir . '/ext/*') ?: [] as $link_dir) {
+            if (!FileSystem::isLink($link_dir)) {
+                continue;
+            }
+            $target = realpath($link_dir);
+            if ($target === false) {
+                continue;
+            }
+            $target = FileSystem::convertPath($target);
+            if (str_starts_with($target . DIRECTORY_SEPARATOR, $php_src_prefix)) {
+                continue;
+            }
+            self::removeExtensionBuildArtifacts($target);
+        }
+    }
+
+    /**
      * Seek php-src/config.log when building PHP, add it to exception.
      */
     protected function seekPhpSrcLogFileOnException(callable $callback, string $source_dir): void
@@ -669,6 +750,36 @@ trait unix
         }
         $php .= "echo '[micro-test-end]';\n";
         return $php;
+    }
+
+    /**
+     * Recursively delete libtool/compiler build artifacts (*.lo, *.o, *.dep, *.la, .libs/) inside
+     * an out-of-tree extension source root. Links themselves are left untouched.
+     *
+     * @param string $dir Directory to clean
+     */
+    private static function removeExtensionBuildArtifacts(string $dir): void
+    {
+        foreach (scandir($dir) ?: [] as $item) {
+            if ($item === '.' || $item === '..' || $item === '.git') {
+                continue;
+            }
+            $path = $dir . DIRECTORY_SEPARATOR . $item;
+            if (is_link($path)) {
+                continue;
+            }
+            if (is_dir($path)) {
+                if ($item === '.libs') {
+                    FileSystem::removeDir($path);
+                    continue;
+                }
+                self::removeExtensionBuildArtifacts($path);
+                continue;
+            }
+            if (preg_match('/\.(?:lo|o|dep|la)$/', $item) === 1) {
+                @unlink($path);
+            }
+        }
     }
 
     /**

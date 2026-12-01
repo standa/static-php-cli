@@ -15,6 +15,8 @@ use StaticPHP\Exception\EnvironmentException;
 use StaticPHP\Exception\WrongUsageException;
 use StaticPHP\Registry\PackageLoader;
 use StaticPHP\Runtime\SystemTarget;
+use StaticPHP\Toolchain\Interface\PackageRequirementsInterface;
+use StaticPHP\Toolchain\ToolchainManager;
 use StaticPHP\Util\BuildManifestDumper;
 use StaticPHP\Util\BuildRootTracker;
 use StaticPHP\Util\DependencyResolver;
@@ -42,6 +44,9 @@ class PackageInstaller
 
     /** @var array<string, array<string>> Unresolved target additional dependencies defined in #[ResolveBuild] */
     protected array $target_additional_dependencies = [];
+
+    /** @var bool Whether this run compiles something and therefore needs the toolchain packages */
+    protected bool $toolchain_packages_required = false;
 
     /** @var bool Whether to download missing sources automatically */
     protected bool $download = true;
@@ -126,6 +131,36 @@ class PackageInstaller
     }
 
     /**
+     * Prefer binary artifacts for the given packages instead of the global default
+     * (which is source). If no binary is available for the current platform, or its
+     * download fails, the downloader still falls back to source.
+     *
+     * This is the programmatic equivalent of `--dl-prefer-binary=pkg1,pkg2`, used by
+     * packages whose binary is hosted but whose source build is only a fallback.
+     *
+     * @param string ...$packages Package/artifact names
+     */
+    public function preferBinary(string ...$packages): static
+    {
+        // Symfony returns null (not true) for an optional option given without a value,
+        // and false when it was not given at all.
+        $current = array_key_exists('dl-prefer-binary', $this->options) ? $this->options['dl-prefer-binary'] : false;
+        if ($current === true || $current === null) {
+            return $this; // already preferred globally
+        }
+
+        // An explicit source-only request must keep winning over our binary preference.
+        $source_only = array_key_exists('dl-source-only', $this->options) ? $this->options['dl-source-only'] : false;
+        if ($source_only === true || $source_only === null || is_string($source_only) && $source_only !== '') {
+            return $this;
+        }
+
+        $names = is_string($current) && $current !== '' ? parse_comma_list($current) : [];
+        $this->options['dl-prefer-binary'] = implode(',', array_values(array_unique([...$names, ...$packages])));
+        return $this;
+    }
+
+    /**
      * Get the BuildRootTracker instance.
      *
      * @return null|BuildRootTracker The tracker instance or null if tracking is disabled
@@ -186,7 +221,12 @@ class PackageInstaller
                 'source-only' => implode(',', array_map(fn ($x) => $x->getName(), $this->build_packages)),
             ];
             if ($binary_only_packages !== []) {
-                $dl_opts['binary-only'] = implode(',', array_map(fn ($x) => $x->getName(), $binary_only_packages));
+                // Merged rather than replaced: a caller's global binary-only (the doctor's pkg-config
+                // fix) has to stay global when the toolchain adds a binary-only package such as zig.
+                $dl_opts['binary-only'] = DownloaderOptions::addToList(
+                    $dl_opts['binary-only'] ?? false,
+                    array_map(fn ($x) => $x->getName(), $binary_only_packages)
+                );
             }
             $downloader = new ArtifactDownloader($dl_opts, $this->interactive);
             $downloader->addArtifacts($this->getArtifacts())->download();
@@ -284,6 +324,9 @@ class PackageInstaller
         // throws if a tool genuinely failed to become available (e.g. no artifact for this platform).
         $this->ensureRequiredTools();
 
+        // Packages the toolchain could not declare before this run installed its prerequisite.
+        $this->warnAboutMissingToolchainPackages();
+
         // Pure install operations must not overwrite the manifest of an existing build.
         if ($this->build_packages !== []) {
             new BuildManifestDumper()->dump($this->packages, $this->build_packages, $this->install_packages, $this);
@@ -315,32 +358,6 @@ class PackageInstaller
         return isset($this->packages[$package_name]);
     }
 
-    /**
-     * Get resolved package names filtered to only packages whose build artifacts are available.
-     * This excludes library packages that haven't been built/installed yet, which naturally
-     * prevents SPCConfigUtil from checking static-lib files of libraries that come after
-     * the current target in the build order (e.g. 'watcher' for frankenphp isn't built
-     * when 'php' is being compiled).
-     *
-     * @return string[] Available resolved package names
-     */
-    public function getAvailableResolvedPackageNames(): array
-    {
-        return array_values(array_filter(
-            array_keys($this->packages),
-            function (string $name): bool {
-                $pkg = $this->packages[$name] ?? null;
-                // Exclude library packages whose build artifacts don't exist yet.
-                // Extensions and targets are not filtered — extensions are compiled into PHP
-                // and don't have standalone build artifacts.
-                if ($pkg instanceof LibraryPackage && $pkg->getType() === 'library' && !$pkg->isInstalled()) {
-                    return false;
-                }
-                return true;
-            }
-        ));
-    }
-
     public function isPackageInstalled(Package|string $package_name): bool
     {
         if (empty($this->packages)) {
@@ -364,11 +381,10 @@ class PackageInstaller
             return $artifact->isBinaryExtracted();
         }
         // Fallback: if the download cache is missing (e.g. download failed or cache was cleared),
-        // still check whether the files are physically present in buildroot.
-        // Note: TargetPackage extends LibraryPackage, but target packages have no
-        // static-libs/headers configured, so isInstalled() would trivially return true for them.
-        // Only apply this fallback to pure library packages.
-        if ($package instanceof LibraryPackage && !($package instanceof TargetPackage)) {
+        // still check whether the declared outputs are physically present. TargetPackage extends
+        // LibraryPackage and reaches this too; a target without declared outputs is simply never
+        // "installed", so no package-type special case is needed here.
+        if ($package instanceof LibraryPackage) {
             return $package->isInstalled();
         }
         // Tool packages: fall back to checking their provided binaries directly on disk.
@@ -529,8 +545,8 @@ class PackageInstaller
         // only reflects the last download and may be stale or cleared). Recorded regardless of
         // $status so the registry self-heals if it was deleted separately from the install dir.
         if ($package instanceof ToolPackage) {
-            $cache_info = ApplicationContext::get(ArtifactCache::class)->getBinaryInfo($artifact->getName(), SystemTarget::getCurrentPlatformString());
-            ToolVersionRegistry::record($artifact->getName(), $cache_info['version'] ?? null);
+            $cache_info = ApplicationContext::get(ArtifactCache::class)->getBinaryInfo($artifact->getName(), $artifact->getBinaryPlatform());
+            ToolVersionRegistry::record($artifact->getName(), $cache_info['version'] ?? null, $artifact->getBinaryPlatform());
         }
 
         if ($status === SPC_STATUS_ALREADY_EXTRACTED) {
@@ -685,7 +701,7 @@ class PackageInstaller
     {
         // target, library and tool packages must have at least source or platform binary
         if (in_array($package->getType(), ['library', 'target', 'tool']) && !$package->getArtifact()?->hasSource() && !$package->getArtifact()?->hasPlatformBinary()) {
-            throw new WrongUsageException("Validation failed: Target package '{$package->getName()}' has no source or current platform (" . SystemTarget::getCurrentPlatformString() . ') binary defined.');
+            throw new WrongUsageException("Validation failed: Target package '{$package->getName()}' has no source or binary defined for current platform (" . ($package->getArtifact()?->getBinaryPlatform() ?? SystemTarget::getCurrentPlatformString()) . ').');
         }
     }
 
@@ -712,6 +728,31 @@ class PackageInstaller
             $this->target_additional_dependencies,
             $this->options['with-suggests'] ?? false
         );
+
+        // gather packages declared by the active toolchain (e.g. the compiler runtime zig does
+        // not ship). They are prepended so they are built before the packages that need them, and
+        // they join as regular install packages so the normal pipeline downloads/builds them and
+        // their own isInstalled() decides skip vs rebuild.
+        $this->toolchain_packages_required = $this->runCompilesSomething($resolved_packages);
+        if ($this->toolchain_packages_required) {
+            $toolchain_packages = array_values(array_filter(
+                $this->collectToolchainPackages(),
+                static fn (string $package): bool => !in_array($package, $pkgs, true)
+            ));
+            // They are fetched pre-built where a binary is published (llvm-tools): building them
+            // from source is only the fallback, unless the user asked for source-only downloads.
+            if ($toolchain_packages !== []) {
+                $this->preferBinary(...$toolchain_packages);
+                $pkgs = [...$toolchain_packages, ...$pkgs];
+                $resolved_packages = DependencyResolver::resolve(
+                    $pkgs,
+                    $this->target_additional_dependencies,
+                    $this->options['with-suggests'] ?? false
+                );
+            }
+        } else {
+            logger()->debug('Nothing is compiled from source in this run, skipping toolchain packages.');
+        }
 
         foreach ($resolved_packages as $pkg_name) {
             $this->packages[$pkg_name] = PackageLoader::getPackage($pkg_name);
@@ -746,6 +787,93 @@ class PackageInstaller
         foreach ($this->packages as $package) {
             $this->injectPackageEnvs($package);
         }
+    }
+
+    /**
+     * Whether this run builds at least one package from source.
+     *
+     * The toolchain packages supply the compiler and its runtime, so they are only needed when
+     * something is actually compiled. Library and tool packages that are installed from a platform
+     * binary, and tool packages without a build stage (e.g. zig itself), need no compiler.
+     *
+     * @param string[] $resolved_packages Package names resolved for this run
+     */
+    private function runCompilesSomething(array $resolved_packages): bool
+    {
+        return array_any($resolved_packages, fn ($pkg_name) => $this->willCompilePackage(PackageLoader::getPackage($pkg_name)));
+    }
+
+    /**
+     * Whether the build loop compiles this package instead of installing a prebuilt binary.
+     *
+     * Mirrors the branch selection in run(): build packages are fetched as source and always
+     * compiled, and an install package is compiled only when it has a build stage with source but
+     * no platform binary to install. Every platform that publishes a binary installs it here,
+     * because run() only forces source-only downloads for build packages.
+     */
+    private function willCompilePackage(Package $package): bool
+    {
+        if ($this->isBuildPackage($package)) {
+            return true;
+        }
+        return $package->hasStage('build')
+            && $package->hasSource()
+            && !($package->getArtifact()?->hasPlatformBinary() ?? false);
+    }
+
+    /**
+     * Report, once per run, any package the active toolchain declared that is still missing.
+     *
+     * This runs after the build/install loop on purpose: that is the first moment the result of
+     * this run is final. The typical case is a machine without zig, where the run installs zig and
+     * can only pick up the packages that depend on it (compiler-rt) on the next one - the compiler
+     * wrapper cannot explain that, and it would repeat the warning for every compile and link.
+     */
+    private function warnAboutMissingToolchainPackages(): void
+    {
+        // A run that compiled nothing never asked for the toolchain packages, so a missing zig is
+        // not a problem here: warning about it would only tell the user to "build again" after a
+        // plain `install-pkg pkg-config`.
+        if (!$this->toolchain_packages_required) {
+            return;
+        }
+        $toolchain = ToolchainManager::getToolchain();
+        if (!$toolchain instanceof PackageRequirementsInterface) {
+            return;
+        }
+        foreach ($toolchain->getRequiredPackages() as $package_name) {
+            if (!PackageLoader::hasPackage($package_name)) {
+                continue;
+            }
+            if (PackageLoader::getPackage($package_name)->isInstalled()) {
+                continue;
+            }
+            logger()->warning(
+                "'{$package_name}' is required by the active toolchain but is not installed. "
+                . 'Run the build again to install it: a run that installs the toolchain itself can '
+                . 'only add its dependent packages on the next one.'
+            );
+        }
+    }
+
+    /**
+     * Package names the active toolchain needs for the current target.
+     *
+     * @return string[]
+     */
+    private function collectToolchainPackages(): array
+    {
+        $toolchain = ToolchainManager::getToolchain();
+        if (!$toolchain instanceof PackageRequirementsInterface) {
+            return [];
+        }
+        $packages = $toolchain->getRequiredPackages();
+        if ($packages === [] && ($missing = $toolchain->checkRequirements()) !== []) {
+            // Not fatal: whoever owns the prerequisite installs it first (doctor for zig), after
+            // which the toolchain packages become available on a later run.
+            logger()->warning('Toolchain packages are not available yet, waiting for: ' . implode(', ', $missing));
+        }
+        return $packages;
     }
 
     /**

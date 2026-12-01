@@ -15,6 +15,7 @@ use StaticPHP\Attribute\Package\ResolveBuild;
 use StaticPHP\Attribute\Package\Stage;
 use StaticPHP\Attribute\Package\Target;
 use StaticPHP\Attribute\Package\Validate;
+use StaticPHP\Attribute\PatchDescription;
 use StaticPHP\Config\PackageConfig;
 use StaticPHP\DI\ApplicationContext;
 use StaticPHP\Exception\WrongUsageException;
@@ -50,7 +51,7 @@ class php extends TargetPackage
     use frankenphp;
 
     /** @var string[] Supported major PHP versions */
-    public const array SUPPORTED_MAJOR_VERSIONS = ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5'];
+    public const array SUPPORTED_MAJOR_VERSIONS = ['7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5', '8.6'];
 
     /**
      * Get PHP version ID from php_version.h
@@ -141,6 +142,7 @@ class php extends TargetPackage
         $package->addBuildOption('disable-opcache-jit', null, null, 'Disable opcache jit');
         $package->addBuildOption('with-config-file-path', null, InputOption::VALUE_REQUIRED, 'Set the path in which to look for php.ini', PHP_OS_FAMILY === 'Windows' ? null : '/usr/local/etc/php');
         $package->addBuildOption('with-config-file-scan-dir', null, InputOption::VALUE_REQUIRED, 'Set the directory to scan for .ini files after reading php.ini', PHP_OS_FAMILY === 'Windows' ? null : '/usr/local/etc/php/conf.d');
+        $package->addBuildOption('with-sysconfdir', null, InputOption::VALUE_REQUIRED, 'Set the sysconfdir (e.g. /etc/php-zts) used by configure (not available on Windows)');
         $package->addBuildOption('with-hardcoded-ini', 'I', InputOption::VALUE_IS_ARRAY | InputOption::VALUE_REQUIRED, 'Patch PHP source code, inject hardcoded INI');
         $package->addBuildOption('enable-zts', null, null, 'Enable thread safe support');
         $package->addBuildOption('no-smoke-test', null, InputOption::VALUE_OPTIONAL, 'Disable smoke test for specific SAPIs, or all if no value provided', false);
@@ -170,8 +172,8 @@ class php extends TargetPackage
             $package->addBuildOption('build-micro', null, null, 'Build micro SAPI');
             $package->addBuildOption('build-cli', null, null, 'Build cli SAPI');
             $package->addBuildOption('build-fpm', null, null, 'Build fpm SAPI (not available on Windows)');
-            $package->addBuildOption('build-embed', null, null, 'Build embed SAPI (not available on Windows)');
-            $package->addBuildOption('build-frankenphp', null, null, 'Build FrankenPHP SAPI (not available on Windows)');
+            $package->addBuildOption('build-embed', null, null, 'Build embed SAPI');
+            $package->addBuildOption('build-frankenphp', null, null, 'Build FrankenPHP SAPI');
             $package->addBuildOption('build-cgi', null, null, 'Build cgi SAPI');
             $package->addBuildOption('build-all', null, null, 'Build all SAPI');
         }
@@ -382,12 +384,7 @@ class php extends TargetPackage
             logger()->info("Adding hardcoded INI [{$source_name} = {$ini_value}]");
         }
         if (!empty($custom_ini)) {
-            // CallbackInvoker resolves by type name or parameter name, never positionally,
-            // so the context must be keyed by SourcePatcher::patchHardcodedINI's parameter names.
-            ApplicationContext::invoke([SourcePatcher::class, 'patchHardcodedINI'], [
-                'php_source_dir' => $package->getSourceDir(),
-                'ini' => $custom_ini,
-            ]);
+            ApplicationContext::invoke([SourcePatcher::class, 'patchHardcodedINI'], ['php_source_dir' => $package->getSourceDir(), 'ini' => $custom_ini]);
         }
 
         // Patch StaticPHP version
@@ -404,9 +401,180 @@ class php extends TargetPackage
         FileSystem::removeDir(BUILD_MODULES_PATH);
     }
 
+    /**
+     * Ensure every resolved extension with an artifact is present in php-src/ext.
+     * Extension sources are extracted to the default source dir (source/{name}); the
+     * in-tree PHP build requires each extension at php-src/ext/{name} with
+     * config.m4/config.w32 directly inside, so link the extension source root into
+     * place before buildconf: a symlink on Unix, an NTFS junction on Windows (with a
+     * plain copy as fallback), so patches always hit the tree actually compiled.
+     *
+     * Existing dirs are classified by markers: a link/junction is our own (refreshed
+     * when its target differs), a .spc-ext-sync marker is our Windows copy fallback
+     * (refreshed), a directory with a configure script is bundled with php-src
+     * (e.g. zip, or imap on PHP < 8.4) and left untouched. Directories without a
+     * configure script (e.g. the ext/imap/tests leftover in PHP 8.4.27 / 8.5.12)
+     * are stubs and get replaced by the extension artifact.
+     */
+    #[BeforeStage('php', 'build')]
+    public function syncExtensionSources(PackageInstaller $installer): void
+    {
+        foreach ($installer->getResolvedPackages(PhpExtensionPackage::class) as $ext) {
+            if ($ext->getArtifact() === null) {
+                continue;
+            }
+            $source_root = $ext->getSourceRoot();
+            if (!is_dir($source_root)) {
+                continue;
+            }
+            $ext_dir = FileSystem::convertPath(SOURCE_PATH . '/php-src/ext/' . $ext->getExtensionName());
+            // shared-only extensions are built by phpize in their own source root and are
+            // never compiled in-tree, so they do not belong in php-src/ext - unlink them from there
+            if (!$ext->isBuildStatic() && !$ext->isBuildWithPhp()) {
+                if (FileSystem::isLink($ext_dir)) {
+                    logger()->debug("Extension [{$ext->getName()}] is shared-only, unlinking {$ext_dir}.");
+                    FileSystem::removeLink($ext_dir);
+                } elseif (is_dir($ext_dir) && file_exists("{$ext_dir}/.spc-ext-sync")) {
+                    FileSystem::removeDir($ext_dir);
+                }
+                continue;
+            }
+            // already in place: bundled with php-src (getBuildDir prefers it for static
+            // builds), extracted directly in-tree, or a correct link/junction
+            if (realpath($ext_dir) === realpath($source_root)) {
+                continue;
+            }
+            if (FileSystem::isLink($ext_dir)) {
+                FileSystem::removeLink($ext_dir);
+            } elseif (is_dir($ext_dir)) {
+                if (!file_exists("{$ext_dir}/.spc-ext-sync") && $ext->hasConfigureScript($ext_dir)) {
+                    // bundled with php-src, keep it
+                    logger()->debug("Extension [{$ext->getName()}] keeps bundled source at {$ext_dir}.");
+                    continue;
+                }
+                // stub dir left by php-src for an unbundled extension, or our stale copy
+                FileSystem::removeDir($ext_dir);
+            }
+            if (PHP_OS_FAMILY === 'Windows') {
+                logger()->debug("Junctioning extension [{$ext->getName()}] source root to {$ext_dir}...");
+                if (!FileSystem::linkDir($source_root, $ext_dir)) {
+                    logger()->notice("Cannot junction extension [{$ext->getName()}] source root, falling back to copy.");
+                    FileSystem::copyDir($source_root, $ext_dir);
+                    FileSystem::writeFile("{$ext_dir}/.spc-ext-sync", $source_root);
+                }
+            } else {
+                logger()->debug("Linking extension [{$ext->getName()}] source root to {$ext_dir}...");
+                symlink($source_root, $ext_dir);
+            }
+        }
+    }
+
+    #[BeforeStage('php', 'build')]
+    #[PatchDescription('Replace XtOffsetOf (removed in PHP 8.6) with offsetof in extension sources')]
+    public function patchExtensionXtOffsetOf(PackageInstaller $installer): void
+    {
+        if (self::getPHPVersionID() < 80600) {
+            return;
+        }
+        foreach ($installer->getResolvedPackages(PhpExtensionPackage::class) as $ext) {
+            // extensions bundled with php-src are already 8.6-clean
+            if ($ext->getArtifact() === null) {
+                continue;
+            }
+            $build_dir = $ext->getBuildDir();
+            if (!is_dir($build_dir)) {
+                continue;
+            }
+            foreach (FileSystem::scanDirFiles($build_dir) ?: [] as $file) {
+                if (!in_array(FileSystem::extname($file), ['c', 'cc', 'cpp', 'cxx', 'h', 'hpp'], true)) {
+                    continue;
+                }
+                $content = FileSystem::readFile($file);
+                if (!str_contains($content, 'XtOffsetOf')) {
+                    continue;
+                }
+                logger()->debug("Replacing XtOffsetOf with offsetof in {$file}");
+                FileSystem::writeFile($file, str_replace('XtOffsetOf', 'offsetof', $content));
+            }
+        }
+    }
+
+    /**
+     * PHP 8.6 dropped a batch of long-deprecated macros that third-party extensions still use.
+     * Append guarded compatibility definitions to a php.h copy so both static extension builds
+     * (compiled against the extracted php-src tree) and phpize builds (against buildroot/include)
+     * keep compiling until the extensions catch up.
+     */
+    public static function installRemovedMacroCompatHeader(string $header): void
+    {
+        if (self::getPHPVersionID() < 80600) {
+            return;
+        }
+        if (!file_exists($header) || str_contains((string) file_get_contents($header), 'SPC_REMOVED_MACRO_COMPAT')) {
+            return;
+        }
+        FileSystem::writeFile($header, <<<'C'
+
+            #ifndef SPC_REMOVED_MACRO_COMPAT
+            #define SPC_REMOVED_MACRO_COMPAT
+            #ifndef XtOffsetOf
+            # define XtOffsetOf(s_type, field) offsetof(s_type, field)
+            #endif
+            #ifndef ZVAL_IS_NULL
+            # define ZVAL_IS_NULL(z) (Z_TYPE_P(z) == IS_NULL)
+            #endif
+            #ifndef zval_dtor
+            # define zval_dtor(zvalue) zval_ptr_dtor_nogc(zvalue)
+            #endif
+            #ifndef zval_is_true
+            # define zval_is_true(op) zend_is_true(op)
+            #endif
+            #ifndef INI_INT
+            # define INI_INT(name) zend_ini_long((name), strlen(name), 0)
+            #endif
+            #ifndef INI_FLT
+            # define INI_FLT(name) zend_ini_double((name), strlen(name), 0)
+            #endif
+            #ifndef INI_STR
+            # define INI_STR(name) zend_ini_string_ex((name), strlen(name), 0, NULL)
+            #endif
+            #ifndef INI_BOOL
+            # define INI_BOOL(name) ((bool) INI_INT(name))
+            #endif
+            #ifndef ZEND_PARSE_PARAMS_THROW
+            # define ZEND_PARSE_PARAMS_THROW 0
+            #endif
+            #ifndef EMPTY_SWITCH_DEFAULT_CASE
+            # define EMPTY_SWITCH_DEFAULT_CASE() default: ZEND_UNREACHABLE(); break;
+            #endif
+            #ifndef zend_parse_parameters_throw
+            # define zend_parse_parameters_throw(num_args, ...) zend_parse_parameters(num_args, __VA_ARGS__)
+            #endif
+            #ifndef ZEND_WRONG_PARAM_COUNT
+            # define ZEND_WRONG_PARAM_COUNT() { zend_wrong_param_count(); return; }
+            #endif
+            #ifndef WRONG_PARAM_COUNT
+            # define WRONG_PARAM_COUNT ZEND_WRONG_PARAM_COUNT()
+            #endif
+            #ifndef OPENBASEDIR_CHECKPATH
+            # define OPENBASEDIR_CHECKPATH(filename) php_check_open_basedir(filename)
+            #endif
+            #endif
+
+            C, FILE_APPEND);
+        logger()->info('Restored macros removed in PHP 8.6 for extension builds');
+    }
+
     #[Stage('postInstall')]
     public function postInstall(TargetPackage $package, PackageInstaller $installer): void
     {
+        // Cross builds produce binaries for the target architecture, which cannot execute on
+        // the build host: every smoke test below (cli, cgi, micro, embed, frankenphp) would
+        // fail with an exec-format error after an otherwise successful build.
+        if (SystemTarget::isCrossCompiling()) {
+            logger()->notice('Cross-compiling: skipping post-install smoke tests, target binaries cannot run on the build host.');
+            return;
+        }
         if ($package->getName() === 'frankenphp') {
             if (SystemTarget::getTargetOS() === 'Windows') {
                 $package->runStage([$this, 'smokeTestFrankenphpForWindows']);

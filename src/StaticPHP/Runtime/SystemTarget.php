@@ -121,6 +121,73 @@ class SystemTarget
     }
 
     /**
+     * Get the platform string of the machine running SPC, in the format of {os}-{arch}, e.g. linux-x86_64.
+     *
+     * Unlike getCurrentPlatformString(), this reports where binaries actually execute and is
+     * affected by neither SPC_TARGET nor EMULATE_PLATFORM: host-run tools (zig, rust, xcaddy,
+     * ...) must download and cache for the real build machine even when a cross build or a
+     * test emulation pretends the platform is something else.
+     */
+    public static function getHostPlatformString(): string
+    {
+        $os = match (PHP_OS_FAMILY) {
+            'Darwin' => 'macos',
+            'Linux' => 'linux',
+            'Windows' => 'windows',
+            default => 'unknown',
+        };
+        return "{$os}-" . GNU_ARCH;
+    }
+
+    public static function getCanonicalTriple(): string
+    {
+        $target = (string) getenv('SPC_TARGET');
+        if ($target !== '' && !str_contains($target, 'native')) {
+            $cleaned = preg_split('/\s+/', trim((string) preg_replace('/(-gnu|-musl)\.[\d.]+/', '$1', $target)))[0] ?? '';
+            if ($cleaned !== '') {
+                return $cleaned;
+            }
+        }
+        $arch = self::getTargetArch();
+        return match (self::getTargetOS()) {
+            'Linux' => $arch . '-linux-' . (self::getLibc() === 'musl' ? 'musl' : 'gnu'),
+            'Darwin' => $arch . '-macos-none',
+            'Windows' => $arch . '-windows-gnu',
+            default => $arch . '-unknown-unknown',
+        };
+    }
+
+    public static function getBuildTriple(): string
+    {
+        return match (PHP_OS_FAMILY) {
+            'Linux' => GNU_ARCH . '-pc-linux-gnu',
+            'Darwin' => GNU_ARCH . '-apple-darwin',
+            'Windows' => GNU_ARCH . '-w64-mingw32',
+            default => GNU_ARCH . '-unknown-unknown',
+        };
+    }
+
+    /**
+     * Whether the target runs on a different OS or CPU architecture than the host (a cross build).
+     *
+     * The architecture comes from the canonical target triple rather than getTargetArch(), so
+     * targets without a dedicated architecture mapping (e.g. arm-linux-musleabihf) count as well.
+     */
+    public static function isCrossCompiling(): bool
+    {
+        if (self::getTargetOS() !== PHP_OS_FAMILY) {
+            return true;
+        }
+        $arch = strtolower(explode('-', self::getCanonicalTriple())[0]);
+        $arch = match ($arch) {
+            'amd64', 'x64' => 'x86_64',
+            'arm64' => 'aarch64',
+            default => $arch,
+        };
+        return $arch !== GNU_ARCH;
+    }
+
+    /**
      * Check if the target OS is a Unix-like system.
      */
     public static function isUnix(): bool

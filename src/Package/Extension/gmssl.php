@@ -16,12 +16,16 @@ class gmssl extends PhpExtensionPackage
 {
     #[BeforeStage('php', [php::class, 'buildconfForUnix'], 'ext-gmssl')]
     #[BeforeStage('php', [php::class, 'buildconfForWindows'], 'ext-gmssl')]
-    #[PatchDescription('Fix ext-gmssl v1.1.1 compatibility with GmSSL >= 3.1.0 where SM2_VERIFY_CTX was removed (unified into SM2_SIGN_CTX)')]
+    #[PatchDescription('Fix ext-gmssl compatibility with GmSSL versions where SM2_VERIFY_CTX was removed (unified into SM2_SIGN_CTX)')]
     public function patchSm2VerifyCtx(): void
     {
         // See: https://github.com/crazywhalecc/static-php-cli/issues/1182
+        $header = BUILD_INCLUDE_PATH . '/gmssl/sm2.h';
+        if (file_exists($header) && str_contains(FileSystem::readFile($header), 'SM2_VERIFY_CTX')) {
+            return;
+        }
         FileSystem::replaceFileStr(
-            "{$this->getSourceDir()}/gmssl.c",
+            "{$this->getBuildDir()}/gmssl.c",
             'SM2_VERIFY_CTX',
             'SM2_SIGN_CTX'
         );
@@ -33,7 +37,7 @@ class gmssl extends PhpExtensionPackage
     public function patchPbkdf2Rename(): void
     {
         FileSystem::replaceFileStr(
-            "{$this->getSourceDir()}/gmssl.c",
+            "{$this->getBuildDir()}/gmssl.c",
             'pbkdf2_hmac_sm3_genkey',
             'sm3_pbkdf2'
         );
@@ -43,7 +47,7 @@ class gmssl extends PhpExtensionPackage
     #[PatchDescription('Add CHECK_LIB to config.w32 for static Windows builds')]
     public function patchBeforeBuildconfWin(): bool
     {
-        $configW32 = "{$this->getSourceDir()}/config.w32";
+        $configW32 = "{$this->getBuildDir()}/config.w32";
         if (str_contains(FileSystem::readFile($configW32), 'CHECK_LIB(')) {
             return false;
         }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace StaticPHP\Artifact;
 
 use StaticPHP\DI\ApplicationContext;
+use StaticPHP\Exception\ExecutionException;
 use StaticPHP\Exception\FileSystemException;
 use StaticPHP\Exception\SPCInternalException;
 use StaticPHP\Exception\WrongUsageException;
@@ -136,6 +137,11 @@ class ArtifactExtractor
             throw new WrongUsageException("Artifact source [{$name}] not downloaded, please download it first!");
         }
 
+        if (($cache_info['cache_type'] ?? null) === 'local') {
+            $artifact->emitAfterSourceExtract($artifact->getSourceDir());
+            return SPC_STATUS_ALREADY_EXTRACTED;
+        }
+
         $source_file = $this->cache->getCacheFullPath($cache_info);
         $target_path = $artifact->getSourceDir();
 
@@ -158,6 +164,9 @@ class ArtifactExtractor
         $extract_config = $artifact->getDownloadConfig('source')['extract'] ?? null;
         if (is_array($extract_config)) {
             $this->doSelectiveExtract($name, $cache_info, $extract_config);
+            if (PHP_OS_FAMILY === 'Windows') {
+                FileSystem::sanitizeSymlinks($target_path);
+            }
             $artifact->emitAfterSourceExtract($target_path);
             logger()->debug("Emitted after-source-extract hooks for [{$name}]");
             return SPC_STATUS_EXTRACTED;
@@ -172,13 +181,22 @@ class ArtifactExtractor
         }
 
         // Remove old directory if hash mismatch
-        if (is_dir($target_path)) {
+        if (FileSystem::isLink($target_path)) {
+            logger()->debug("Source [{$name}] is linked to a local directory, relinking...");
+            $this->assertSourceDirClean($name, $target_path, FileSystem::removeLink($target_path));
+        } elseif (is_dir($target_path)) {
             logger()->notice("Source [{$name}] hash mismatch, re-extracting...");
-            FileSystem::removeDir($target_path);
+            $this->assertSourceDirClean($name, $target_path, FileSystem::removeDir($target_path));
         }
 
         logger()->info("Extracting source [{$name}] to {$target_path}...");
         $this->doStandardExtract($name, $cache_info, $target_path);
+
+        if (PHP_OS_FAMILY === 'Windows') {
+            // symlinks in archives (e.g. LICENSE-zstd in php-ext-zstd) break
+            // tooling like xcopy, materialize them as regular files
+            FileSystem::sanitizeSymlinks($target_path);
+        }
 
         // Emit after hooks
         $artifact->emitAfterSourceExtract($target_path);
@@ -197,7 +215,7 @@ class ArtifactExtractor
     protected function extractBinary(Artifact $artifact): int
     {
         $name = $artifact->getName();
-        $platform = SystemTarget::getCurrentPlatformString();
+        $platform = $artifact->getBinaryPlatform();
         $cache_info = $this->cache->getBinaryInfo($name, $platform);
 
         if ($cache_info === null) {
@@ -358,6 +376,28 @@ class ArtifactExtractor
     }
 
     /**
+     * Fail loudly when the stale source tree could not be removed before extraction.
+     *
+     * Extracting over a partially removed tree silently mixes the old version's sources and
+     * build artifacts with the new one (e.g. object files built against a previous PHP
+     * version's headers being linked into the new build).
+     *
+     * @throws ExecutionException When the old directory is still there
+     */
+    protected function assertSourceDirClean(string $name, string $target_path, bool $removed): void
+    {
+        if ($removed && !file_exists($target_path) && !FileSystem::isLink($target_path)) {
+            return;
+        }
+        $hint = PHP_OS_FAMILY === 'Windows' ? ' (Windows: rmdir /s /q "' . FileSystem::convertPath($target_path) . '")' : '';
+        throw new ExecutionException(
+            "Failed to remove stale source directory for artifact [{$name}]: {$target_path}\n" .
+            'Refusing to extract on top of it, because old build artifacts would leak into the new source tree.' . "\n" .
+            'Remove it manually and retry.' . $hint,
+        );
+    }
+
+    /**
      * Check if artifact is already extracted with correct hash.
      *
      * Handles both directory targets (hash stored in $path/.spc-hash) and
@@ -506,7 +546,7 @@ class ArtifactExtractor
      *
      * Supports: tar, tar.gz, tgz, tar.bz2, tar.xz, txz, zip, exe
      *
-     * @param bool $merge when true, merge zip contents into existing target dir instead of wiping it
+     * @param bool $merge when true, merge contents into existing target dir instead of wiping it
      */
     protected function extractArchive(string $filename, string $target, bool $merge = false): void
     {
@@ -515,10 +555,17 @@ class ArtifactExtractor
 
         $extname = FileSystem::extname($filename);
 
-        if ($extname !== 'exe' && !is_dir($target)) {
-            FileSystem::createDir($target);
+        if ($extname !== 'exe') {
+            // tar extraction merges into whatever is already there, so a re-extract would
+            // leave files from the previous version behind
+            if (!$merge && is_dir($target)) {
+                FileSystem::removeDir($target);
+            }
             if (!is_dir($target)) {
-                throw new FileSystemException("Failed to create target directory: {$target}");
+                FileSystem::createDir($target);
+                if (!is_dir($target)) {
+                    throw new FileSystemException("Failed to create target directory: {$target}");
+                }
             }
         }
         match (SystemTarget::getTargetOS()) {

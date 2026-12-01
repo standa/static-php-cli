@@ -24,12 +24,11 @@ class pgsql extends PhpExtensionPackage
     public function getUnixConfigureArg(bool $shared, PackageBuilder $builder, PackageInstaller $installer): string
     {
         if (php::getPHPVersionID() >= 80400) {
-            $libfiles = new SPCConfigUtil(['libs_only_deps' => true, 'absolute_libs' => true])->getPackageDepsConfig('postgresql', array_keys($installer->getResolvedPackages()))['libs'];
-            $libfiles = str_replace("{$builder->getLibDir()}/lib", '-l', $libfiles);
-            $libfiles = str_replace('.a', '', $libfiles);
+            // These override pkg-config, so they must carry libpq itself too
+            $libs = new SPCConfigUtil(['no_php' => true, 'libs_only_deps' => true])->configForResolvedBuild(['postgresql'], $installer)['libs'];
             return '--with-pgsql' . ($shared ? '=shared' : '') .
                 ' PGSQL_CFLAGS=-I' . $builder->getIncludeDir() .
-                ' PGSQL_LIBS="-L' . $builder->getLibDir() . ' ' . $libfiles . '"';
+                ' PGSQL_LIBS="-L' . $builder->getLibDir() . ' ' . $libs . '"';
         }
         return '--with-pgsql=' . ($shared ? 'shared,' : '') . $builder->getBuildRootPath();
     }
@@ -41,6 +40,41 @@ class pgsql extends PhpExtensionPackage
             return '--with-pgsql';
         }
         return "--with-pgsql={$builder->getBuildRootPath()}";
+    }
+
+    #[BeforeStage('php', [php::class, 'buildconfForUnix'], 'ext-pgsql')]
+    #[PatchDescription('Link the static libpq dependencies in the libpq version check on PHP < 8.4')]
+    public function patchBeforeBuildconfForUnix(TargetPackage $package, PackageInstaller $installer): void
+    {
+        $libs = new SPCConfigUtil(['no_php' => true, 'libs_only_deps' => true])
+            ->configForResolvedBuild(['postgresql'], $installer)['libs'];
+        self::patchLibpqVersionCheck("{$package->getSourceDir()}/ext/pgsql/config.m4", $libs);
+    }
+
+    /**
+     * PHP < 8.4 checks libpq with `AC_CHECK_LIB(pq, PQlibVersion, ...)`, which links only
+     * `-lpq`. PostgreSQL >= 18 keeps libpgcommon/libpgport as separate static archives, and
+     * libpq itself references OpenSSL/zlib/etc., so the check fails on macOS with undefined
+     * symbols unless the full static dependency list is on the link line. Pass the same
+     * libraries as AC_CHECK_LIB's OTHER-LIBRARIES argument.
+     */
+    public static function patchLibpqVersionCheck(string $config, string $libs): void
+    {
+        if (!is_file($config) || php::getPHPVersionID() >= 80400) {
+            return;
+        }
+
+        if (str_contains(FileSystem::readFile($config), '-lpgcommon')) {
+            return;
+        }
+
+        FileSystem::replaceFileUser($config, static function (string $content) use ($libs): string {
+            return preg_replace_callback(
+                '/^([ \t]*AC_CHECK_LIB\(pq, PQlibVersion,.*)\)$/m',
+                static fn (array $match): string => $match[1] . ', [' . $libs . '])',
+                $content
+            );
+        });
     }
 
     #[BeforeStage('php', [php::class, 'buildconfForWindows'], 'ext-pgsql')]
@@ -67,7 +101,8 @@ class pgsql extends PhpExtensionPackage
     public function getSharedExtensionEnv(): array
     {
         $parent = parent::getSharedExtensionEnv();
-        $parent['CFLAGS'] .= ' -std=c17 -Wno-int-conversion';
+        // gnu17, not c17: PHP 8.6 headers use typeof
+        $parent['CFLAGS'] .= ' -std=gnu17 -Wno-int-conversion';
         return $parent;
     }
 }

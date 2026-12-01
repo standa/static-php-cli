@@ -33,6 +33,7 @@ class TestBotCommand extends BaseCommand
     private const array PHP_VERSION_LABELS = [
         'test/php-83' => '8.3',
         'test/php-84' => '8.4',
+        'test/php-86' => '8.6',
     ];
 
     private const string DEFAULT_PHP_VERSION = '8.5';
@@ -273,7 +274,7 @@ class TestBotCommand extends BaseCommand
             '`need-test` (gate)',
             '`test/linux` `test/windows` `test/macos` (platform)',
             '`test/tier2` (extra arch)',
-            '`test/php-83` `test/php-84` (PHP version)',
+            '`test/php-83` `test/php-84` `test/php-86` (PHP version)',
             '`sapi/frankenphp` (extra FrankenPHP SAPI build)',
         ]);
 

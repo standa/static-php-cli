@@ -18,6 +18,7 @@ Pick the installation method that fits your use case:
 | Method | Best for |
 |---|---|
 | Pre-built binary | Most users — download and run, no dependencies |
+| PHAR | Users who already have PHP >= 8.4 installed and prefer a single `.phar` file |
 | From source | Contributors, or anyone who needs to modify core build logic |
 | Vendor mode | Integrating StaticPHP into an existing PHP project |
 
@@ -26,6 +27,28 @@ Pick the installation method that fits your use case:
 `spc` has no runtime dependencies — download the binary for your platform and it's ready to go.
 
 > Fun fact: `spc` itself is a static PHP binary built with StaticPHP. We use StaticPHP to build StaticPHP's own build tool.
+
+Stable releases are immutable and versioned. Resolve the current stable tag from `LATEST_VERSION.txt`, then download the binary for your platform:
+
+```bash
+ver=$(curl -fsSL https://dl.static-php.dev/v3/spc-bin/LATEST_VERSION.txt)
+
+# Linux x86_64
+curl -#fSL "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-linux-x86_64" -o spc
+# Linux arm64
+curl -#fSL "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-linux-aarch64" -o spc
+# macOS x86_64
+curl -#fSL "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-macos-x86_64" -o spc
+# macOS arm64
+curl -#fSL "https://dl.static-php.dev/v3/spc-bin/${ver}/spc-macos-aarch64" -o spc
+```
+
+```powershell [Windows x64]
+$ver = (Invoke-WebRequest -UseBasicParsing https://dl.static-php.dev/v3/spc-bin/LATEST_VERSION.txt).Content.Trim()
+curl.exe -#fSL "https://dl.static-php.dev/v3/spc-bin/$ver/spc-windows-x64.exe" -o spc.exe
+```
+
+If you do not need to lock a build to specific dependency versions, you can also use the nightly `spc` build; it resolves the latest dependencies and includes the most recent upstream patches:
 
 ::: code-group
 ```shell [Linux x86_64]
@@ -40,8 +63,8 @@ curl -#fSL https://dl.static-php.dev/v3/spc-bin/nightly/spc-macos-x86_64 -o spc
 ```shell [macOS arm64]
 curl -#fSL https://dl.static-php.dev/v3/spc-bin/nightly/spc-macos-aarch64 -o spc
 ```
-```powershell [Windows x86_64]
-curl.exe -#fSL https://dl.static-php.dev/v3/spc-bin/nightly/spc-windows-x86_64.exe -o spc.exe
+```powershell [Windows x64]
+curl.exe -#fSL https://dl.static-php.dev/v3/spc-bin/nightly/spc-windows-x64.exe -o spc.exe
 ```
 :::
 
@@ -50,6 +73,25 @@ On Linux and macOS, mark the binary as executable before running it:
 ```bash
 chmod +x spc && ./spc --version
 ```
+
+## PHAR
+
+If you already have PHP >= 8.4 installed, you can use the `spc.phar` archive published alongside each release. It requires the `mbstring,posix,pcntl,iconv,phar,zlib` extensions.
+
+```bash
+# stable
+ver=$(curl -fsSL https://dl.static-php.dev/v3/spc-bin/LATEST_VERSION.txt)
+curl -#fSL "https://dl.static-php.dev/v3/spc-bin/${ver}/spc.phar" -o spc.phar
+
+# nightly
+curl -#fSL https://dl.static-php.dev/v3/spc-bin/nightly/spc.phar -o spc.phar
+
+chmod +x spc.phar && ./spc.phar --version
+# or run it through PHP explicitly
+php spc.phar --version
+```
+
+`spc.phar` is also attached to every [GitHub Release](https://github.com/crazywhalecc/static-php-cli/releases).
 
 ## From source
 

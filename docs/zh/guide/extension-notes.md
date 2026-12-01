@@ -19,6 +19,7 @@ HTTP3 支持默认未启用，需在编译时添加 `--with-libs="nghttp2,nghttp
 2. swoole 目前不支持 PHP 8.0 版本 curl 的 hook（后续有可能会修复）。
 3. 编译时只包含 `swoole` 扩展时不会完整开启支持的 Swoole 数据库协程 hook，如需使用请加入对应的 `swoole-hook-xxx` 扩展。
 4. swoole 在部分扩展组合下可能出现 `zend_mm_heap corrupted` 问题，暂未找到是什么原因导致的。
+5. Swoole 暂不支持 PHP 8.6。为 PHP 8.6 选择 `swoole` 会直接校验失败；`SPC_SKIP_PHP_VERSION_CHECK=yes` 只会绕过校验，Swoole 源码仍会编译失败。
 
 ## swoole-hook-pgsql
 
@@ -104,14 +105,6 @@ bin/spc build gd --with-libs=freetype,libjpeg,libavif,libwebp --build-cli
 
 ## pgsql
 
-~~pgsql ssl 连接与 openssl 3.2.0 不兼容。相关链接：~~
-
-- ~~<https://github.com/Homebrew/homebrew-core/issues/155651>~~
-- ~~<https://github.com/Homebrew/homebrew-core/pull/155699>~~
-- ~~<https://github.com/postgres/postgres/commit/c82207a548db47623a2bfa2447babdaa630302b9>~~
-
-pgsql 16.2 修复了这个 Bug，现在正常工作了。
-
 在 pgsql 使用 SSL 连接时，可能存在 `error:80000002:system library::No such file or directory` 错误，
 解决办法详见 [FAQ](../faq/)。
 
@@ -157,3 +150,6 @@ parallel 扩展只支持 PHP 8.0 及以上版本，并只支持 ZTS 构建（`--
 2. 在 Linux 或 macOS 上使用 `--with-libs="mimalloc"` 进行构建将覆盖默认分配器。
 3. 目前，这还处于实验阶段，但建议在线程环境中使用。
 
+## http
+
+1. 不支持 Windows。
