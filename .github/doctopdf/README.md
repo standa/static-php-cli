@@ -39,20 +39,22 @@ autofix, `install-vswhere`, calls `PackageInstaller::run()` →
 `GlobalEnvManager::afterInit()` → `MSVCToolchain::afterInit()` →
 `WindowsUtil::findVisualStudio()`, which throws `vswhere.exe not found, please run
 'doctor' command first` — for the tool it is in the middle of installing. Upstream
-bug in 3.0.0-alpha1; re-check after upgrading spc.
+bug in 3.0.0-alpha1, still present in 3.0.0; re-check after upgrading spc.
 
 The config is not called `craft.yml` because upstream's `.gitignore` ignores that
 name at any depth; `spc craft` takes the path as an argument instead.
 
 ## Releasing
 
-Tag format is `doctopdf-php-<php-version>-<build>`:
+Tag format is `doctopdf-php-<x.y.z>-<build>`. The tag picks the PHP version, so
+one commit can release every supported line:
 
 ```bash
-git tag doctopdf-php-8.5.8-1 && git push origin doctopdf-php-8.5.8-1
+for v in 8.4.28 8.5.13 8.6.0; do git tag doctopdf-php-$v-1; done
+git push origin doctopdf-php-8.4.28-1 doctopdf-php-8.5.13-1 doctopdf-php-8.6.0-1
 ```
 
-That runs the same workflow on the tag and publishes four assets:
+Each tag runs the workflow on its own and publishes a release with four assets:
 
 | Asset | |
 |---|---|
@@ -64,12 +66,13 @@ That runs the same workflow on the tag and publishes four assets:
 The binaries ship standalone as well as bundled so consumers can fetch just what
 they need — e.g. pull `micro.sfx` at build time instead of vendoring it into a repo.
 
-**The tag's PHP version is checked against the binary.** `php-version` in the craft
-file is pinned to major.minor, so php.net serves whatever the latest 8.5.x is on the
-day the tag builds. A tag claiming `8.5.8` that produces `8.5.9` fails the build
-rather than publishing a release whose name lies. Either re-tag, or pin the full
-version in `doctopdf-craft.yml` (`php-version: '8.5.8'` — the php.net release API
-accepts a full version).
+**The tag pins the PHP version.** The workflow's *resolve PHP version* step copies
+`doctopdf-craft.yml` to `$RUNNER_TEMP` with `php-version` replaced by the tag's
+`x.y.z` (php.net's release API accepts a full version), so the binary always
+matches the release name. A final step still checks `PHP_VERSION` against the tag
+as a safety net. A manual *Run workflow* takes an optional `php-version` input
+(`8.4`, `8.6.0`, ...); left empty it uses the craft file's own `php-version`.
+Latest versions: `https://www.php.net/releases/?json&version=8.6`.
 
 Upstream's `release-build.yml` is unrelated — it releases the `spc` tool itself,
 and its S3 publish step is gated on `github.repository == 'crazywhalecc/static-php-cli'`,
@@ -91,12 +94,8 @@ needs stdout/stderr, which a GUI-subsystem binary does not have.
 
 ## Patches this fork carries against upstream core
 
-Keep these when rebasing on upstream — both are v3-alpha bugs, so re-test after
-upgrading spc and drop them once fixed upstream.
-
-| File | Change |
-|---|---|
-| `src/Package/Target/php.php` | `beforeBuild()` passed a positional array to `ApplicationContext::invoke()`, but `CallbackInvoker` resolves by type/parameter name only, so `patchHardcodedINI`'s `$php_source_dir` was unresolvable. Only reachable when `with-hardcoded-ini` is set — which this build does. |
+None. The `patchHardcodedINI` argument fix in `src/Package/Target/php.php` that
+this fork used to carry landed upstream before 3.0.0.
 
 Everything else is additive and lives under `.github/`.
 
@@ -114,5 +113,5 @@ Everything else is additive and lives under `.github/`.
   `oleaut32`/`ole32` at run time and needs no shared-extension loading.
 - **Static PHP has no `dl()`.** Anything missing from `doctopdf-craft.yml` cannot
   be added later without a rebuild.
-- **This fork tracks StaticPHP v3, currently `3.0.0-alpha1`.** Pin to a known-good
+- **This fork tracks StaticPHP v3, currently `3.0.0`.** Pin to a known-good
   commit before shipping; `BUILD-INFO.txt` in each zip records which one produced it.

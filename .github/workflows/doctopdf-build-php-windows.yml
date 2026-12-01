@@ -8,15 +8,20 @@ name: DocToPdf — build PHP (Windows x64, com_dotnet)
 
 on:
   workflow_dispatch:
+    inputs:
+      php-version:
+        description: 'PHP version (8.4, 8.5.13, 8.6, ...). Empty = php-version from the craft file.'
+        required: false
+        default: ''
   push:
-    tags: [ 'doctopdf-php-*' ]   # e.g. doctopdf-php-8.5.3-1 -> also publishes a Release
+    tags: [ 'doctopdf-php-*' ]   # e.g. doctopdf-php-8.5.13-1 -> builds 8.5.13 and publishes a Release
 
 permissions:
   contents: write                # required by the release step
 
 env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  CRAFT_FILE: .github/doctopdf/doctopdf-craft.yml
+  CRAFT_SOURCE: .github/doctopdf/doctopdf-craft.yml
 
 jobs:
   build:
@@ -39,6 +44,37 @@ jobs:
           key: spc-vendor-${{ hashFiles('composer.lock') }}
 
       - run: composer install --no-dev --classmap-authoritative --no-interaction --no-progress
+
+      # One craft file serves every PHP line. The version comes from (in order):
+      # the tag (doctopdf-php-<x.y.z>-<n> pins the full x.y.z, so the binary
+      # always matches the release name), the workflow_dispatch input, or the
+      # craft file's own php-version. The result is written to a copy in
+      # RUNNER_TEMP, which every later step uses as CRAFT_FILE.
+      - name: resolve PHP version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = ''
+          if ("${{ github.ref_type }}" -eq 'tag') {
+            if ("${{ github.ref_name }}" -notmatch '^doctopdf-php-(\d+\.\d+\.\d+)-\d+$') {
+              throw "Tag '${{ github.ref_name }}' does not match doctopdf-php-<x.y.z>-<build>"
+            }
+            $ver = $Matches[1]
+          } elseif ("${{ inputs.php-version }}" -ne '') {
+            $ver = "${{ inputs.php-version }}"
+          }
+          $out = Join-Path $env:RUNNER_TEMP 'doctopdf-craft.yml'
+          $yml = Get-Content -Raw $env:CRAFT_SOURCE
+          if ($ver -ne '') {
+            if ($ver -notmatch '^\d+\.\d+(\.\d+)?$') { throw "Invalid PHP version '$ver'" }
+            $new = $yml -replace "(?m)^php-version:.*$", "php-version: '$ver'"
+            if ($new -eq $yml -and $yml -notmatch "(?m)^php-version: '$([regex]::Escape($ver))'") {
+              throw "Could not find a php-version line in $env:CRAFT_SOURCE"
+            }
+            $yml = $new
+          }
+          Set-Content -Path $out -Value $yml -Encoding utf8NoBOM
+          "CRAFT_FILE=$out" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Select-String -Path $out -Pattern '^php-version:' | Write-Host
 
       # php-src is re-fetched every run (craft forces ignore-cache=php-src when
       # php-version is set), but libraries and tools cache fine.
@@ -101,10 +137,9 @@ jobs:
       # ---- release (tags only) ----------------------------------------------
       # Tag format: doctopdf-php-<php-version>-<build>, e.g. doctopdf-php-8.5.8-1
       #
-      # craft pins php-version to major.minor, so php.net serves whatever the
-      # latest 8.5.x is on the day the tag builds. Assert the tag's claim against
-      # the binary rather than shipping a release whose name lies about its
-      # contents.
+      # The tag's x.y.z is pinned into the craft file above, so this should
+      # always pass. Kept as a safety net: never ship a release whose name lies
+      # about its contents.
       - name: check tag matches the built PHP version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
